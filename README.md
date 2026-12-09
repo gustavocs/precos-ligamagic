@@ -56,6 +56,11 @@ issue neste repositório para conversarmos.
   do dia (horário de Brasília). Depois disso, **Recalcular** busca de novo só as cartas
   vencidas (até lá o painel mostra o último valor conhecido). Use **Limpar cache** para
   buscar tudo de novo.
+- Se a LigaMagic ou o CloudFront falharem em algumas cartas (erro passageiro), a extensão
+  tenta de novo sozinha até 3 vezes e **não guarda a falha no cache**. As que continuarem
+  com erro aparecem numa linha "N cartas com erro ao buscar, **tentar novamente**", que busca apenas
+  essas cartas, sem refazer as que já deram certo. "Sem preço" é outra coisa: a Liga não tem oferta
+  da carta (use ✎ para informar o valor).
 
 ## Privacidade
 

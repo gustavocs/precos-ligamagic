@@ -88,6 +88,13 @@ test("página de desafio do Cloudflare", () => {
   assert.equal(L.isChallengePage("<title>Mother of Runes | LigaMagic</title>"), false);
 });
 
+test("página de erro do CloudFront não é carta sem preço", () => {
+  assert.equal(L.isErrorPage("<title>ERROR: The request could not be satisfied</title>"), true);
+  assert.equal(L.isErrorPage("<TITLE>502 Bad Gateway</TITLE>"), true);
+  assert.equal(L.isErrorPage("<title>Mother of Runes | LigaMagic</title>"), false);
+  assert.equal(L.isErrorPage(""), false);
+});
+
 test("id do deck a partir da URL do Moxfield", () => {
   assert.equal(L.deckIdFromPath("/decks/oEWXWHM5eEGMmopExLWRCA"), "oEWXWHM5eEGMmopExLWRCA");
   assert.equal(L.deckIdFromPath("/decks/personal"), null);

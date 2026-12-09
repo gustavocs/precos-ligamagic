@@ -6,6 +6,7 @@
   // Se a Liga atualizar mais tarde (ex.: às 3h), basta mudar rolloverHour.
   const CACHE_RULES = { rolloverHour: 0, missingTtlMs: 6 * 3600e3 }; // "não encontrada": 6h
   const REQUEST_GAP_MS = 900;      // intervalo entre requisições à LigaMagic
+  const RETRY_DELAYS_MS = [2500, 6000]; // espera antes da 2ª e da 3ª tentativa se a Liga/CloudFront falhar
   const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
   const CRITERIA = { min: "Menor", medium: "Médio", max: "Maior" };
   const SORTS = { priceDesc: "Preço ↓", priceAsc: "Preço ↑", name: "Nome A–Z" };
@@ -46,10 +47,12 @@
     const key = cacheKey(name);
     const entry = (await chrome.storage.local.get(key))[key];
     if (!entry) return undefined;
+    // "Não encontrada" gravada por versões antigas (sem nf) pode ter sido falha do CloudFront.
+    if (!entry.prices && !entry.nf) return undefined;
     return L.isCacheFresh(entry, Date.now(), CACHE_RULES) ? entry : undefined;
   }
   const cacheSet = (name, prices) =>
-    chrome.storage.local.set({ [cacheKey(name)]: { prices, ts: Date.now() } });
+    chrome.storage.local.set({ [cacheKey(name)]: { prices, ts: Date.now(), ...(prices ? {} : { nf: true }) } });
 
   // Lê o cache sem olhar a validade: para exibir o último preço conhecido.
   async function cacheRead(name) {
@@ -83,12 +86,21 @@
   const analyze = (html, name) => L.analyzeCardPage(html, parseHTML(html), name);
   let listingInRaw = null; // null = ainda não sabemos se a lista de ofertas vem no HTML cru
 
+  // Falha passageira (CloudFront, 5xx, rede, aba que não carregou): NÃO é "carta sem preço"
+  // e não pode ir para o cache.
+  class TransientError extends Error {}
+
   async function fetchFromLiga(name) {
     const url = L.ligaUrl(name);
 
     if (fetchMode === "fetch") {
       const r = await send({ type: "fetchText", url });
-      if (r && !r.error && r.status < 400 && !L.isChallengePage(r.text)) {
+      if (!r || r.error) throw new TransientError(r?.error || "sem resposta");
+      if (r.status >= 500 || L.isErrorPage(r.text)) {
+        throw new TransientError(`LigaMagic respondeu ${r.status}`);
+      }
+      if (r.status === 404) return { status: "ok", prices: null };
+      if (r.status < 400 && !L.isChallengePage(r.text)) {
         const raw = analyze(r.text, name);
         // Página em grade (muitas reimpressões): os preços já vêm no HTML cru, sem ofertas.
         if (raw.grid) return { status: "ok", prices: raw.prices };
@@ -100,7 +112,7 @@
         // A lista de ofertas pode só existir depois do JavaScript: confere na aba.
         const t = await send({ type: "renderAndExtract", url });
         if (t?.status === "challenge") return { status: "challenge" };
-        if (t?.status === "ok") {
+        if (t?.status === "ok" && !L.isErrorPage(t.html)) {
           const rendered = analyze(t.html, name);
           if (rendered.listingFound) {
             listingInRaw = false;
@@ -110,14 +122,30 @@
         }
         return { status: "ok", prices: raw.prices };
       }
-      fetchMode = "tab"; // Cloudflare bloqueou o fetch: daqui em diante, só aba
+      fetchMode = "tab"; // Cloudflare/403 bloqueou o fetch: daqui em diante, só aba
     }
 
     const r = await send({ type: "renderAndExtract", url });
-    if (r?.error) throw new Error(r.error);
+    if (r?.error) throw new TransientError(r.error);
     if (r?.status === "challenge") return { status: "challenge" };
-    if (r?.status === "ok") return { status: "ok", prices: analyze(r.html, name).prices };
-    return { status: "ok", prices: null };
+    if (r?.status === "ok") {
+      if (L.isErrorPage(r.html)) throw new TransientError("página de erro da LigaMagic/CloudFront");
+      return { status: "ok", prices: analyze(r.html, name).prices };
+    }
+    // "notfound"/"navigating": a aba não chegou a carregar a página.
+    throw new TransientError("a página não carregou");
+  }
+
+  // Tenta de novo com espera crescente quando a falha é passageira.
+  async function fetchWithRetry(name) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fetchFromLiga(name);
+      } catch (e) {
+        if (!(e instanceof TransientError) || attempt >= RETRY_DELAYS_MS.length) throw e;
+        await sleep(RETRY_DELAYS_MS[attempt]);
+      }
+    }
   }
 
   async function priceCard(card) {
@@ -127,7 +155,7 @@
         if (cached.prices) return { status: "ok", prices: cached.prices, lookup };
         continue;
       }
-      const res = await fetchFromLiga(lookup);
+      const res = await fetchWithRetry(lookup); // falha passageira lança e nada é guardado
       await sleep(REQUEST_GAP_MS);
       if (res.status === "challenge") return res;
       await cacheSet(lookup, res.prices);
@@ -199,7 +227,19 @@
 
   // Busca o preço das cartas que entram na conta e ainda não têm preço.
   // Chamada de novo quando uma opção passa a contar mais cartas (ex.: sideboard).
-  let pricing = false, pricingAgain = false;
+  let pricing = false, pricingAgain = false, retryFailed = false;
+
+  // Cartas cuja busca deu erro (falha passageira) e sem preço manual: alvo do "tentar novamente".
+  // "Não encontrada" na Liga não entra: refazer a busca não muda nada.
+  function failedCards() {
+    const seen = new Set();
+    return (state.deck?.cards || []).filter((c) => {
+      const p = state.prices[c.name];
+      if (!L.isPriced(c, settings) || p?.status !== "error" || overrides[c.name] != null || seen.has(c.name)) return false;
+      seen.add(c.name);
+      return true;
+    });
+  }
 
   async function priceMissing() {
     if (pricing) { pricingAgain = true; return; }
@@ -210,7 +250,11 @@
         const runId = state.runId;
         if (!state.deck) break;
         const byName = new Map();
+        const force = retryFailed;
+        retryFailed = false;
+        const retry = new Set(force ? failedCards().map((c) => c.name) : []);
         for (const c of state.deck.cards) {
+          if (retry.has(c.name)) delete state.prices[c.name];
           if (L.isPriced(c, settings) && !state.prices[c.name] && !byName.has(c.name)) byName.set(c.name, c);
         }
         // O que entra no total primeiro; sideboard e comandante (só consulta) depois.
@@ -225,7 +269,7 @@
           try {
             res = await priceCard(card);
           } catch (e) {
-            res = { status: "error", prices: null, lookup: card.lookups[0], error: e.message };
+            res = { status: "error", prices: null, lookup: card.lookups[0], error: e.message }; // não vai para o cache
           }
           if (runId !== state.runId) { pricingAgain = true; break; }
           if (res.status === "challenge") {
@@ -408,8 +452,8 @@
       case "done":
         if (state.restored) return restoredLine(missing);
         return missing
-          ? `${missing} ${missing === 1 ? "carta ficou" : "cartas ficaram"} sem preço. Use ✎ para informar o valor manualmente.`
-          : "Todos os preços encontrados.";
+          ? `${missing} ${missing === 1 ? "carta está" : "cartas estão"} sem preço, use ✎ para informar o valor manualmente.`
+          : failedCards().length ? "" : "Todos os preços encontrados.";
       default: return "";
     }
   }
@@ -546,6 +590,7 @@
         <div class="meter" role="meter" aria-valuemin="0"><div class="fill"></div></div>
         <p class="balance"></p>
       </div>
+      <p class="retry-line" hidden></p>
       <p class="status"></p>
       <div class="controls">
         <label>Preço ${selectOf("criterion", CRITERIA)}</label>
@@ -607,7 +652,17 @@
 
       const status = $(".status");
       status.classList.toggle("alert", state.phase === "challenge" || state.phase === "error");
-      status.innerHTML = statusLine(missing);
+      // "Sem preço" aqui são só as que a Liga não tem; as que deram erro ficam na linha de cima.
+      const errored = (state.deck?.cards || [])
+        .filter((c) => L.isCounted(c, settings) && merged[c.name]?.status === "error").length;
+      status.innerHTML = statusLine(missing - errored);
+      status.hidden = !status.innerHTML;
+
+      const failed = state.phase === "done" ? failedCards().length : 0;
+      const retryLine = $(".retry-line");
+      retryLine.hidden = !failed;
+      retryLine.innerHTML = `${failed} ${failed === 1 ? "carta" : "cartas"} com erro ao buscar, ` +
+        `<button class="link" data-action="retry" title="Busca de novo só as cartas sem preço">tentar novamente</button>`;
 
       // A lista é a única parte redesenhada por inteiro: ordem e etiquetas mudam a cada preço.
       const list = $(".list");
@@ -654,6 +709,7 @@
       else if (!p) price = state.restored
         ? `<span class="muted" title="Ainda não buscado. Clique em Recalcular.">—</span>`
         : `<span class="muted">…</span>`;
+      else if (p.status === "error") price = `<span class="warn" title="${esc("Falha ao carregar: " + (p.error || "erro de rede") + ". Use Tentar de novo.")}">erro</span>`;
       else if (v == null) price = `<span class="warn">sem preço</span>`;
       else {
         const hint = priceHint(p.prices) + (counted ? "" : (priceHint(p.prices) ? ". " : "") + "Não entra no total.");
@@ -698,6 +754,9 @@
       render();
     } else if (action === "refresh") {
       run();
+    } else if (action === "retry") {
+      retryFailed = true;
+      priceMissing();
     } else if (action === "clear") {
       clearCache().then(run);
     } else if (action === "edit") {
@@ -923,6 +982,11 @@
     button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible {
       outline: 2px solid var(--gold); outline-offset: 2px;
     }
+    .retry-line { margin: 10px 0 0; }
+    .retry-line[hidden] { display: none; }
+    .retry-line:not([hidden]) + .status { margin-top: 4px; }
+    .status[hidden] { display: none; }
+    button.link { background: none; border: none; padding: 0; font: inherit; color: var(--gold); text-decoration: underline; cursor: pointer; }
     button.quiet { background: transparent; color: var(--muted); }
     button.icon { background: transparent; border: none; color: var(--muted); font-size: 18px; padding: 0 4px; line-height: 1; }
     .pill { display: flex; gap: 10px; align-items: baseline; border-radius: 999px; padding: 8px 14px; background: var(--bg); border: none; touch-action: none; }
