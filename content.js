@@ -5,6 +5,7 @@
   // Preço encontrado vale até a virada do dia (a LigaMagic atualiza uma vez por dia).
   // Se a Liga atualizar mais tarde (ex.: às 3h), basta mudar rolloverHour.
   const CACHE_RULES = { rolloverHour: 0, missingTtlMs: 6 * 3600e3 }; // "não encontrada": 6h
+  const NF_VERSION = 2; // sobe quando a detecção de "não encontrada" ficar mais rígida
   const REQUEST_GAP_MS = 900;      // intervalo entre requisições à LigaMagic
   const RETRY_DELAYS_MS = [2500, 6000]; // espera antes da 2ª e da 3ª tentativa se a Liga/CloudFront falhar
   const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
@@ -47,12 +48,13 @@
     const key = cacheKey(name);
     const entry = (await chrome.storage.local.get(key))[key];
     if (!entry) return undefined;
-    // "Não encontrada" gravada por versões antigas (sem nf) pode ter sido falha do CloudFront.
-    if (!entry.prices && !entry.nf) return undefined;
+    // "Não encontrada" só vale se gravada com a checagem atual (nf === NF_VERSION). As de
+    // versões anteriores podem ter sido falha do CloudFront (aba ainda carregando).
+    if (!entry.prices && entry.nf !== NF_VERSION) return undefined;
     return L.isCacheFresh(entry, Date.now(), CACHE_RULES) ? entry : undefined;
   }
   const cacheSet = (name, prices) =>
-    chrome.storage.local.set({ [cacheKey(name)]: { prices, ts: Date.now(), ...(prices ? {} : { nf: true }) } });
+    chrome.storage.local.set({ [cacheKey(name)]: { prices, ts: Date.now(), ...(prices ? {} : { nf: NF_VERSION }) } });
 
   // Lê o cache sem olhar a validade: para exibir o último preço conhecido.
   async function cacheRead(name) {
@@ -84,6 +86,9 @@
   // Edição da primeira oferta do marketplace + preço dessa edição no JSON.
   // Sem oferta listada: menor preço entre as edições. Sem JSON: blocos da página.
   const analyze = (html, name) => L.analyzeCardPage(html, parseHTML(html), name);
+  // Página sem dado nenhum de carta (nem grade, nem edições, nem ofertas): não é "sem preço".
+  const NO_DATA = "a página da LigaMagic veio sem dados de preço";
+  const hasData = (html) => L.hasCardData(html, parseHTML(html));
   let listingInRaw = null; // null = ainda não sabemos se a lista de ofertas vem no HTML cru
 
   // Falha passageira (CloudFront, 5xx, rede, aba que não carregou): NÃO é "carta sem preço"
@@ -108,7 +113,10 @@
           listingInRaw = true;
           return { status: "ok", prices: raw.prices };
         }
-        if (listingInRaw === true) return { status: "ok", prices: raw.prices }; // carta sem ofertas
+        if (listingInRaw === true) { // carta sem ofertas
+          if (!raw.prices && !hasData(r.text)) throw new TransientError(NO_DATA);
+          return { status: "ok", prices: raw.prices };
+        }
         // A lista de ofertas pode só existir depois do JavaScript: confere na aba.
         const t = await send({ type: "renderAndExtract", url });
         if (t?.status === "challenge") return { status: "challenge" };
@@ -120,6 +128,7 @@
             return { status: "ok", prices: rendered.prices };
           }
         }
+        if (!raw.prices && !hasData(r.text)) throw new TransientError(NO_DATA);
         return { status: "ok", prices: raw.prices };
       }
       fetchMode = "tab"; // Cloudflare/403 bloqueou o fetch: daqui em diante, só aba
@@ -130,7 +139,9 @@
     if (r?.status === "challenge") return { status: "challenge" };
     if (r?.status === "ok") {
       if (L.isErrorPage(r.html)) throw new TransientError("página de erro da LigaMagic/CloudFront");
-      return { status: "ok", prices: analyze(r.html, name).prices };
+      const found = analyze(r.html, name);
+      if (!found.prices && !hasData(r.html)) throw new TransientError(NO_DATA);
+      return { status: "ok", prices: found.prices };
     }
     // "notfound"/"navigating": a aba não chegou a carregar a página.
     throw new TransientError("a página não carregou");

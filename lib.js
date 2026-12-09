@@ -214,6 +214,13 @@ var LigaPrecos = (() => {
     return best;
   }
 
+  // A página tem algum dado de carta reconhecível (grade, edições, oferta ou blocos de preço)?
+  // Sem nada disso, não dá para dizer "sem preço": pode ser página de erro/degradada.
+  function hasCardData(html, root) {
+    return !!(findCardsGrid(html) || findEditions(html) || firstListingEdition(root) ||
+      root.querySelector(".price-mkp"));
+  }
+
   function isChallengePage(html) {
     return /<title>\s*Just a moment|challenge-platform|cf-chl-/i.test(html || "");
   }
@@ -377,7 +384,7 @@ var LigaPrecos = (() => {
     normName, indexDeck, findCard, inlineLabel,
     parseBRL, pricesFromHTML, findEditions, pricesFromEditions, extractPrices,
     findCardsGrid, pricesFromGrid,
-    firstListingEdition, matchEdition, analyzeCardPage, isChallengePage, isErrorPage, ligaUrl,
+    firstListingEdition, matchEdition, analyzeCardPage, hasCardData, isChallengePage, isErrorPage, ligaUrl,
     deckIdFromPath, moxfieldDeckApi, lookupNames, isBasicLand,
     flattenDeck, isCounted, isPriced, computeTotal, priceDay, isCacheFresh,
   };

@@ -95,6 +95,13 @@ test("página de erro do CloudFront não é carta sem preço", () => {
   assert.equal(L.isErrorPage(""), false);
 });
 
+test("página sem nenhum dado de carta não conta como carta sem preço", () => {
+  const has = (html) => L.hasCardData(html, doc(html));
+  assert.equal(has("<html><body><h1>Oops</h1></body></html>"), false);
+  assert.equal(has('<div class="price-mkp"><div class="min"><div class="price">R$ 1,00</div></div></div>'), true);
+  assert.equal(has('<script>var cardsjson = [{"nEN":"X","p1a":"0.00"}];</script>'), true);
+});
+
 test("id do deck a partir da URL do Moxfield", () => {
   assert.equal(L.deckIdFromPath("/decks/oEWXWHM5eEGMmopExLWRCA"), "oEWXWHM5eEGMmopExLWRCA");
   assert.equal(L.deckIdFromPath("/decks/personal"), null);

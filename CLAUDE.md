@@ -65,7 +65,7 @@ sessão. A aba é fechada com `releaseWorkerTab` ao terminar a fila.
 detectada por `L.isErrorPage`) lançam `TransientError` em `fetchFromLiga`; `fetchWithRetry`
 tenta até 3 vezes (`RETRY_DELAYS_MS`) e, se persistir, a carta fica com `status: "error"` e
 **nada é gravado no cache** (antes virava "não encontrada" por 6 h). O link `retry`
-(linha "N cartas com erro ao buscar, tentar novamente" acima do status) refaz só `failedCards()`: cartas com `status: "error"` e sem preço manual (a Liga não ter a carta é outra coisa: "sem preço", sem retry). "Não encontrada" gravada no cache leva `nf: true`; entradas nulas sem `nf` (versões antigas, podem ter sido falha) contam como vencidas em `cacheGet`.
+(linha "N cartas com erro ao buscar, tentar novamente" acima do status) refaz só `failedCards()`: cartas com `status: "error"` e sem preço manual (a Liga não ter a carta é outra coisa: "sem preço", sem retry). "Não encontrada" gravada no cache leva `nf: NF_VERSION`; entradas nulas com outro `nf` (versões antigas, podem ter sido falha) contam como vencidas em `cacheGet`. Suba `NF_VERSION` sempre que a detecção de "não encontrada" ficar mais rígida.
 
 ## Armazenamento (`chrome.storage.local`)
 

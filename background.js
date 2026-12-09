@@ -62,6 +62,8 @@ async function readPricesInPage() {
     await sleep(250);
   }
   if (/just a moment/i.test(document.title)) return { status: "challenge" };
+  // A página ficou "carregando" (ex.: CloudFront/WAF demorando): ainda não dá para ler.
+  if (document.readyState !== "complete") return { status: "loading" };
   // A lista de ofertas pode ser montada por JavaScript depois do carregamento.
   const listingDeadline = Date.now() + 4000;
   while (Date.now() < listingDeadline && !document.querySelector("#marketplace-stores .store")) {
@@ -90,11 +92,12 @@ async function renderAndExtract(url) {
 
   let result = await inspect(tabId);
   // O desafio do Cloudflare às vezes se resolve sozinho e recarrega a página.
-  for (let i = 0; i < 2 && (result.status === "challenge" || result.status === "navigating"); i++) {
+  const waiting = (r) => r.status === "challenge" || r.status === "navigating" || r.status === "loading";
+  for (let i = 0; i < 2 && waiting(result); i++) {
     await waitForComplete(tabId, 12000);
     result = await inspect(tabId);
   }
-  if (result.status === "navigating") result = { status: "notfound" };
+  if (result.status === "navigating" || result.status === "loading") result = { status: "notfound" };
   return result;
 }
 
